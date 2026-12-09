@@ -1173,6 +1173,9 @@ def _desired_header(flat, old_header):
             seen.add(k); header.append(k)
     return header
 
+# ★ append_row 는 반드시 table_range="A1" 로 호출한다.
+#   지정하지 않으면 구글시트가 '마지막 표'를 스스로 찾아 그 표의 첫 열부터 붙이는데,
+#   표 아래 엉뚱한 칸(예: H13)에 글자가 하나라도 있으면 그 열(H)부터 행이 밀려 저장된다(2026-11-25 실제 발생).
 def _save_row_to_gsheet(result):
     """구글시트 results 탭에 1행 추가.
     기존 헤더가 표준과 다르면(구버전) 기존 데이터를 '칼럼명 기준'으로
@@ -1199,7 +1202,7 @@ def _save_row_to_gsheet(result):
 
     # 헤더가 이미 표준과 동일 → 단순 추가
     if has_header and old_header == desired:
-        ws.append_row(new_row)
+        ws.append_row(new_row, table_range="A1")
         return True
 
     # ★ 기존 헤더가 새 헤더의 '앞부분'과 같으면(칼럼이 뒤에만 추가된 경우: 35 → 80칼럼)
@@ -1211,7 +1214,7 @@ def _save_row_to_gsheet(result):
     if has_header and old_trim and desired[:len(old_trim)] == old_trim:
         # (인자 이름을 명시: gspread 5.x·6.x 는 update() 의 인자 순서가 서로 달라 이름으로 넘겨야 안전하다)
         ws.update(range_name=f"A1:{rowcol_to_a1(1, len(desired))}", values=[desired])
-        ws.append_row(new_row)
+        ws.append_row(new_row, table_range="A1")
         return True
 
     # 헤더가 다르거나 없음 → 기존 행을 칼럼명 기준으로 재매핑하여 전체 재기록
@@ -1222,6 +1225,9 @@ def _save_row_to_gsheet(result):
         rowmap = {old_header[i]: row[i] for i in range(min(len(old_header), len(row)))}
         migrated.append([_cell_str(rowmap.get(col, "")) for col in desired])
     migrated.append(new_row)
+    # ★ 빈 행을 건너뛰어 행 수가 줄었으면, 아래쪽에 옛 행이 그대로 남지 않도록 빈 줄로 덮어쓴다.
+    while len(migrated) < len(existing):
+        migrated.append([""] * len(desired))
 
     end = rowcol_to_a1(len(migrated), len(desired))
     ws.update(f"A1:{end}", migrated)
