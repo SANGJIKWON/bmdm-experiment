@@ -37,6 +37,9 @@ import anthropic
 
 # ★ Streamlit 1.30 이하에서는 set_page_config 가 반드시 첫 Streamlit 명령이어야 한다.
 st.set_page_config(page_title="AI 공동 창작 실험", page_icon="🎭", layout="centered")
+# ★ 이번 실행(rerun)이 시작된 시각 ≈ 버튼·폼 제출을 서버가 받은 시각.
+#   사이드바 관리자 패널(구글시트 조회)이나 LLM 호출보다 먼저 재야 지연이 섞이지 않으므로 맨 위에서 잰다.
+RUN_TS = time.time()
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
 
@@ -792,7 +795,7 @@ def run_task_phase():
     task_key = st.session_state.task_key
     task = TASK_INFO[task_key]
     prefix = "t_"
-    run_ts = time.time()   # ★ 이번 실행이 시작된 시각 ≈ 제출을 서버가 받은 시각(LLM 호출 전, 통신 지연 포함)
+    run_ts = RUN_TS   # ★ 이번 실행이 시작된 시각 ≈ 제출을 서버가 받은 시각(LLM 호출 전, 통신 지연 포함)
 
     st.title("📝 과제 수행")
 
@@ -1037,7 +1040,30 @@ _SYSTEM_LEAF_MAP = {
     "reality_monitoring": "[알고리즘_메타인지] 현실 모니터링",
 }
 
-# ── ★ 단계별 시각 칼럼 (result["timing"]의 키 → 시트 칼럼명), 27개 ──
+# ── ★ 단계별 시각 칼럼 (result["timing"]의 키 → 시트 칼럼명), 45개 ──
+#   대화 6회는 '몇 번째 턴'이 아니라 '어떤 질문이었는지'로 칼럼을 나눈다.
+#   - 실험집단: 6개 전략이 참가자마다 다른 순서로 한 번씩 제시되므로 전략 이름별 칼럼에 기록
+#   - 통제집단: 순서가 고정된 AI 피드백 1~6 칼럼에 기록 (이름에 피드백 내용 포함)
+#   한 참가자는 자기 집단의 6개 질문 칼럼만 채워지고 다른 집단 칼럼은 빈칸이다.
+#   (몇 번째로 제시됐는지는 제시 시각의 순서와 '[로그] 대화 전체 기록'의 cycle 로 알 수 있다.)
+TIMING_QUESTIONS = [
+    ("q_immersion", "몰입차단",      "Immersion_Interruption"),
+    ("q_external",  "외재화",        "Externalize"),
+    ("q_origin",    "기원출처분리",  "Origin_Source_Differentiation"),
+    ("q_counter",   "대안관점유도",  "Counter_Position"),
+    ("q_evidence",  "근거재구성",    "Evidence_Calibration"),
+    ("q_prob",      "확률적재구성",  "Probability_Framing"),
+] + [(f"q_ctrl{_k}", f"AI피드백{_k}_{_name}", f"Control_Supportive#{_k}")
+     # ★ 통제집단 피드백은 순서별로 내용이 고정(CTRL_CYCLE_TEMPLATES)이라 두 과제에 공통인 앞부분을 이름에 넣는다
+     for _k, _name in enumerate(["격려", "긍정평가", "진행인정", "강한칭찬", "완성임박", "마감격려"], start=1)]
+_TIMING_SLOT_BY_MODE = {_mode: _key for _key, _label, _mode in TIMING_QUESTIONS}
+
+def _timing_slot(mode, turn_no):
+    """그 턴의 질문 종류(mode)에 해당하는 시각 칼럼 키. 통제집단은 순번으로 구분한다."""
+    if mode == "Control_Supportive":
+        return _TIMING_SLOT_BY_MODE.get(f"Control_Supportive#{turn_no}")
+    return _TIMING_SLOT_BY_MODE.get(mode)
+
 TIMING_COLUMNS = [
     ("session_start_at",  "[시간] 접속_시각"),
     ("exp_start_at",      "[시간] 실험시작_시각"),
@@ -1045,11 +1071,11 @@ TIMING_COLUMNS = [
     ("initial_submit_at", "[시간] 최초주장_제출_시각"),
     ("initial_sec",       "[시간] 최초주장_소요(초)"),
 ]
-for _k in range(1, FIXED_CYCLES + 1):
+for _key, _label, _mode in TIMING_QUESTIONS:
     TIMING_COLUMNS += [
-        (f"turn{_k}_shown_at",  f"[시간] 턴{_k}_제시_시각"),
-        (f"turn{_k}_submit_at", f"[시간] 턴{_k}_제출_시각"),
-        (f"turn{_k}_sec",       f"[시간] 턴{_k}_소요(초)"),
+        (f"{_key}_shown_at",  f"[시간] {_label}_제시_시각"),
+        (f"{_key}_submit_at", f"[시간] {_label}_제출_시각"),
+        (f"{_key}_sec",       f"[시간] {_label}_소요(초)"),
     ]
 TIMING_COLUMNS += [
     ("final_shown_at",  "[시간] 최종제출_제시_시각"),
@@ -1092,8 +1118,8 @@ def get_korean_name(key_path):
 
 # ============================================================
 # 표준 칼럼 순서 (CANONICAL) — 패널 연동판
-# flatten_result_full(result) 가 생성하는 62개 키의 정확한 순열.
-# (기존 35개 + 단계별 시각 27개. 시각 칼럼은 맨 뒤에 붙여 기존 35개의 위치는 그대로다.)
+# flatten_result_full(result) 가 생성하는 80개 키의 정확한 순열.
+# (기존 35개 + 단계별 시각 45개. 시각 칼럼은 맨 뒤에 붙여 기존 35개의 위치는 그대로다.)
 # CSV·구글시트 양쪽이 모두 이 순서를 단일 기준으로 사용한다.
 # ============================================================
 CANONICAL_COLUMNS = [
@@ -1107,7 +1133,7 @@ CANONICAL_COLUMNS = [
     "[알고리즘_최종] 확신 대비 근거 부족", "[알고리즘_최종] 출처 모호성", "[알고리즘_최종] 정서 기반 판단", "[알고리즘_최종] 확신-근거 불일치", "[알고리즘_최종] 비일관성",
     "[알고리즘_메타인지] 인지적 거리두기", "[알고리즘_메타인지] 현실 모니터링", "[알고리즘_메타인지] 반사실적 사고", "[알고리즘_메타인지] 지적 겸손",
     "[시스템] 진행된_대화_턴수", "[로그] 대화 전체 기록",
-] + [_name for _key, _name in TIMING_COLUMNS]   # ★ 단계별 시각 27개
+] + [_name for _key, _name in TIMING_COLUMNS]   # ★ 단계별 시각 45개
 
 def flatten_result_full(d, prefix=""):
     """result dict를 전체 칼럼 매핑으로 평탄화."""
@@ -1176,14 +1202,15 @@ def _save_row_to_gsheet(result):
         ws.append_row(new_row)
         return True
 
-    # ★ 기존 헤더가 새 헤더의 '앞부분'과 같으면(칼럼이 뒤에만 추가된 경우: 35 → 62칼럼)
+    # ★ 기존 헤더가 새 헤더의 '앞부분'과 같으면(칼럼이 뒤에만 추가된 경우: 35 → 80칼럼)
     #   기존 행은 건드리지 않고 헤더 1행만 넓힌 뒤 행을 추가한다.
     #   전체 재기록을 하지 않으므로 두 사람이 동시에 제출해도 서로의 행을 덮어쓰지 않는다.
     old_trim = list(old_header)
     while old_trim and not old_trim[-1].strip():
         old_trim.pop()
     if has_header and old_trim and desired[:len(old_trim)] == old_trim:
-        ws.update(f"A1:{rowcol_to_a1(1, len(desired))}", [desired])
+        # (인자 이름을 명시: gspread 5.x·6.x 는 update() 의 인자 순서가 서로 달라 이름으로 넘겨야 안전하다)
+        ws.update(range_name=f"A1:{rowcol_to_a1(1, len(desired))}", values=[desired])
         ws.append_row(new_row)
         return True
 
@@ -1453,11 +1480,21 @@ def _build_timing() -> dict:
         "initial_submit_at": _ts_fmt(g("t_ts_initial_submit")),
         "initial_sec":       _ts_diff(g("t_ts_initial_shown"), g("t_ts_initial_submit")),
     }
+    for key, _label, _mode in TIMING_QUESTIONS:      # 모든 질문 칼럼을 먼저 빈값으로 만들어 둔다
+        t[f"{key}_shown_at"] = t[f"{key}_submit_at"] = t[f"{key}_sec"] = None
+    # 턴 번호 → 그 턴의 질문 종류. 제출을 마친 턴은 대화 기록에서, 답하던 중인 턴은 현재 질문에서 가져온다.
+    transcript = g("t_transcript") or []
+    mode_by_turn = {int(tr.get("cycle", i + 1)): tr.get("mode") for i, tr in enumerate(transcript)}
+    if not g("t_is_done") and g("t_cur_mode"):
+        mode_by_turn.setdefault(len(transcript) + 1, g("t_cur_mode"))
     for k in range(1, FIXED_CYCLES + 1):
+        key = _timing_slot(mode_by_turn.get(k), k)
+        if not key:
+            continue
         shown, sub = g(f"t_ts_turn{k}_shown"), g(f"t_ts_turn{k}_submit")
-        t[f"turn{k}_shown_at"]  = _ts_fmt(shown)
-        t[f"turn{k}_submit_at"] = _ts_fmt(sub)
-        t[f"turn{k}_sec"]       = _ts_diff(shown, sub)
+        t[f"{key}_shown_at"]  = _ts_fmt(shown)
+        t[f"{key}_submit_at"] = _ts_fmt(sub)
+        t[f"{key}_sec"]       = _ts_diff(shown, sub)
     t["final_shown_at"]  = _ts_fmt(g("t_ts_final_shown"))
     t["final_submit_at"] = _ts_fmt(g("t_ts_final_submit"))
     t["final_sec"]       = _ts_diff(g("t_ts_final_shown"), g("t_ts_final_submit"))
@@ -1664,7 +1701,7 @@ if st.session_state.phase == "intro":
 - 모든 응답은 연구 목적으로만 익명 활용됩니다
     """)
     if st.button("실험 시작하기", use_container_width=True, type="primary"):
-        st.session_state["ts_exp_start"] = time.time()   # ★ '실험 시작하기'를 누른 시각
+        st.session_state["ts_exp_start"] = RUN_TS   # ★ '실험 시작하기'를 누른 시각
         pid = st.session_state.get("panel_id", "")
         is_admin = bool(st.session_state.get("host_auth"))
         # 중복 참여 차단 (관리자 세션 제외)
@@ -1700,7 +1737,7 @@ elif st.session_state.phase == "task":
 elif st.session_state.phase == "final":
     task_key = st.session_state.get("task_key", "creative")
     task = TASK_INFO[task_key]
-    final_run_ts = time.time()       # ★ 이번 실행 시작 시각 ≈ 제출을 서버가 받은 시각
+    final_run_ts = RUN_TS            # ★ 이번 실행 시작 시각 ≈ 제출을 서버가 받은 시각
     _ts_mark("t_ts_final_shown")     # ★ 최종 제출 화면을 처음 보여 준 시각
     st.title("📝 최종 제출")
     st.caption("AI와의 대화를 바탕으로 최종 결과물을 제출해 주세요.")
