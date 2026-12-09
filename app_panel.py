@@ -120,6 +120,25 @@ def now_kst_str():
 #   소요(초) = 제출 − 제시. 읽기·생각·작성 시간과 필수값 경고 뒤 다시 제출하기까지의 시간이 모두 들어가고,
 #   AI 응답 생성 대기 시간은 들어가지 않는다(다음 턴 제시 시각 − 이번 턴 제출 시각으로 따로 계산 가능).
 #   시각은 세션에 epoch 초(float)로 보관하고 저장할 때 KST 문자열로 바꾼다.
+# ── ★ 과제 상태를 '한 번에' 반영하기 (중복 클릭 대비) ──
+#   Streamlit은 실행 도중 사용자가 버튼을 또 누르면, 다음 st.session_state 접근 지점에서 실행을 끊고 처음부터 다시 돈다.
+#   AI 응답을 만드는 몇 초 사이에 값을 하나씩 저장하면 '일부만 저장된' 상태로 끊겨
+#   다음 화면에서 KeyError(t_cur_prompts)가 나거나 턴 기록과 다음 질문이 어긋난다(2026-12-09 실제 발생).
+#   그래서 계산을 지역 변수로 모두 끝낸 뒤 결과 묶음을 키 하나(t_pending_commit)에 한 번에 넣고,
+#   그 묶음을 풀어 각 키에 옮긴다. 옮기는 도중 끊겨도 묶음이 남아 있어 다음 실행 맨 앞에서 다시 옮긴다.
+_PENDING_KEY = "t_pending_commit"
+
+def _apply_pending_commit():
+    pending = st.session_state.get(_PENDING_KEY)
+    if pending:
+        for k, v in pending.items():
+            st.session_state[k] = v
+        st.session_state[_PENDING_KEY] = None
+
+def _task_commit(values: dict):
+    st.session_state[_PENDING_KEY] = values   # ← 이 한 줄이 반영 시점(되거나 안 되거나 둘 중 하나)
+    _apply_pending_commit()
+
 def _ts_mark(key):
     """해당 화면을 '처음' 그린 시각만 기록한다(경고 후 재표시·재실행에도 처음 시각 유지)."""
     if st.session_state.get(key) is None:
@@ -817,29 +836,33 @@ def run_task_phase():
         elif submitted and pre_conf == 0:
             st.warning("완벽도 슬라이더를 움직여 값을 선택해 주세요.")
         elif submitted:
-            st.session_state[prefix+"ts_initial_submit"] = run_ts   # ★ 최초 주장 제출 시각
+            # ★ LLM 호출을 포함한 모든 계산을 지역 변수로 먼저 끝내고, 마지막에 한 번에 반영한다(_task_commit).
             claims = engine.Extract_Claims(user_input)
             claim = claims[0]
             state = ConversationState()
             init_m = engine.Calculate_HI(claim, state)
             state.hallucination_metrics = init_m
-            st.session_state[prefix+"initial_input"] = user_input
-            st.session_state[prefix+"pre_confidence"] = pre_conf
-            st.session_state[prefix+"claim"] = claim
-            st.session_state[prefix+"state"] = state
-            st.session_state[prefix+"initial_metrics"] = init_m
-            st.session_state[prefix+"used_modes"] = []
-            st.session_state[prefix+"transcript"] = []
-            st.session_state[prefix+"is_done"] = False
             # 첫 프롬프트
             if group == "control":
-                st.session_state[prefix+"cur_prompts"] = generate_control_prompt(user_input, [], task_key)
-                st.session_state[prefix+"cur_mode"] = "Control_Supportive"
+                first_mode = "Control_Supportive"
+                first_prompts = generate_control_prompt(user_input, [], task_key)
             else:
                 # ★ 적응형: 예상 HI 감소폭이 가장 큰 전략 선택
-                mode, _ = engine.Select_Best_Strategy(claim, state, [])
-                st.session_state[prefix+"cur_mode"] = mode
-                st.session_state[prefix+"cur_prompts"] = generate_experimental_prompt(mode, user_input, [], task_key)
+                first_mode, _ = engine.Select_Best_Strategy(claim, state, [])
+                first_prompts = generate_experimental_prompt(first_mode, user_input, [], task_key)
+            _task_commit({
+                prefix+"ts_initial_submit": run_ts,   # ★ 최초 주장 제출 시각
+                prefix+"pre_confidence": pre_conf,
+                prefix+"claim": claim,
+                prefix+"state": state,
+                prefix+"initial_metrics": init_m,
+                prefix+"used_modes": [],
+                prefix+"transcript": [],
+                prefix+"is_done": False,
+                prefix+"cur_mode": first_mode,
+                prefix+"cur_prompts": first_prompts,
+                prefix+"initial_input": user_input,
+            })
             st.rerun()
 
     # [B] 대화 진행
@@ -911,7 +934,12 @@ def run_task_phase():
                 st.warning("응답 내용을 입력해 주세요.")
             elif sent:
                 cur_mode = st.session_state[prefix+"cur_mode"]
-                st.session_state[f"{prefix}ts_turn{turn_no}_submit"] = run_ts   # ★ 이번 턴 응답 제출 시각
+                cur_prompts = st.session_state[prefix+"cur_prompts"]
+                used_modes = st.session_state.get(prefix+"used_modes", [])
+                # ★ 세션에 들어 있는 객체를 직접 고치지 않고 사본으로 계산한다.
+                #   (도중에 실행이 끊겨 다시 돌아도 같은 응답이 두 번 반영되지 않도록)
+                claim = copy.deepcopy(claim)
+                state = copy.deepcopy(state)
 
                 # [#1,#3] 측정은 참가자 자유응답 텍스트만 사용. 슬라이더 값은 HI에 주입하지 않음.
                 engine.Update_Claim(claim, cur_mode, user_resp)
@@ -929,9 +957,9 @@ def run_task_phase():
                 metrics = engine.Calculate_HI(claim, state)
                 state.hallucination_metrics = metrics
                 state.cycle_count += 1
-                transcript.append({
+                transcript = transcript + [{
                     "cycle": cycle_done+1, "mode": cur_mode,
-                    "assistant_prompts": st.session_state[prefix+"cur_prompts"],
+                    "assistant_prompts": cur_prompts,
                     "user_response": user_resp,
                     "probability_slider": prob_val,
                     "shown_at": _ts_fmt(shown_ts),              # ★ AI 질문 제시 시각
@@ -939,24 +967,28 @@ def run_task_phase():
                     "response_sec": _ts_diff(shown_ts, run_ts), # ★ 응답에 걸린 시간(초)
                     "hallucination_metrics": dict(metrics),
                     "meta_cognitive_activation": dict(state.meta_cognitive_activation),
-                })
-                st.session_state[prefix+"transcript"] = transcript
-                st.session_state[prefix+"state"] = state
-                st.session_state[prefix+"claim"] = claim
+                }]
+                new_vals = {
+                    f"{prefix}ts_turn{turn_no}_submit": run_ts,   # ★ 이번 턴 응답 제출 시각
+                    prefix+"transcript": transcript,
+                    prefix+"state": state,
+                    prefix+"claim": claim,
+                }
                 if cycle_done+1 >= FIXED_CYCLES:
                     state.stop_reason = f"{FIXED_CYCLES}회 완료"
-                    st.session_state[prefix+"is_done"] = True
+                    new_vals[prefix+"is_done"] = True
                 else:
                     if group == "control":
-                        st.session_state[prefix+"cur_prompts"] = generate_control_prompt(user_resp, transcript, task_key)
-                        st.session_state[prefix+"cur_mode"] = "Control_Supportive"
+                        new_vals[prefix+"cur_prompts"] = generate_control_prompt(user_resp, transcript, task_key)
+                        new_vals[prefix+"cur_mode"] = "Control_Supportive"
                     else:
-                        used = st.session_state[prefix+"used_modes"] + [cur_mode]
-                        st.session_state[prefix+"used_modes"] = used
+                        used = used_modes + [cur_mode]
                         # ★ 적응형: 갱신된 claim·state 기준으로 다음 전략 선택
                         nxt, _ = engine.Select_Best_Strategy(claim, state, used)
-                        st.session_state[prefix+"cur_mode"] = nxt
-                        st.session_state[prefix+"cur_prompts"] = generate_experimental_prompt(nxt, user_resp, transcript, task_key)
+                        new_vals[prefix+"used_modes"] = used
+                        new_vals[prefix+"cur_mode"] = nxt
+                        new_vals[prefix+"cur_prompts"] = generate_experimental_prompt(nxt, user_resp, transcript, task_key)
+                _task_commit(new_vals)
                 st.rerun()
 
         if is_done:
@@ -1314,6 +1346,7 @@ def render_host_panel():
             if target in ("intro","final","done"):
                 if target in ("final","done"):
                     _ensure_task_done()
+                    st.session_state["t_final_committed"] = False   # ★ 관리자가 최종 제출을 다시 시험할 수 있게
                 st.session_state.phase = target
             elif target == "task_init":
                 for k in [kk for kk in st.session_state if kk.startswith("t_")]:
@@ -1660,6 +1693,7 @@ def init_session():
     _ts_mark("ts_session_start")   # ★ 이 세션이 처음 열린 시각
 
 init_session()
+_apply_pending_commit()   # ★ 반영 도중 끊긴 과제 상태가 있으면 화면을 그리기 전에 마저 반영
 render_host_panel()
 
 # 관리자 배너
@@ -1744,6 +1778,10 @@ elif st.session_state.phase == "final":
     task_key = st.session_state.get("task_key", "creative")
     task = TASK_INFO[task_key]
     final_run_ts = RUN_TS            # ★ 이번 실행 시작 시각 ≈ 제출을 서버가 받은 시각
+    # ★ 저장은 이미 끝났는데 완료 화면으로 넘어가기 직전에 실행이 끊긴 경우(중복 클릭) → 다시 저장하지 않고 완료 화면으로
+    if st.session_state.get("t_final_committed"):
+        st.session_state.phase = "done"
+        st.rerun()
     _ts_mark("t_ts_final_shown")     # ★ 최종 제출 화면을 처음 보여 준 시각
     st.title("📝 최종 제출")
     st.caption("AI와의 대화를 바탕으로 최종 결과물을 제출해 주세요.")
@@ -1766,13 +1804,21 @@ elif st.session_state.phase == "final":
         else:
             st.session_state["t_ts_final_submit"] = final_run_ts   # ★ 최종 제출 시각
             result = _build_result(STATUS_COMPLETE, post_conf, final_title.strip(), final_reason.strip())
-            saved_ok = _persist_result(result)
-            st.session_state.gsheet_saved = saved_ok
-            if not str(st.session_state.get("participant_id", "")).startswith("ADMIN_"):
+            _is_admin_row = str(st.session_state.get("participant_id", "")).startswith("ADMIN_")
+            _cell_key = st.session_state.get("cell", "")
+            # ★ 이 표시 이후로는 버튼이 또 눌려 다시 실행돼도 저장·카운트를 반복하지 않는다(중복 행 방지).
+            st.session_state["t_final_committed"] = True
+            try:
+                saved_ok = _persist_result(result)
+            except Exception:
+                st.session_state["t_final_committed"] = False   # 저장 자체가 실패하면 다시 제출할 수 있게 되돌림
+                raise
+            if not _is_admin_row:
                 try:
-                    increment_cell_count(st.session_state.get("cell", ""))
+                    increment_cell_count(_cell_key)
                 except Exception:
                     pass
+            st.session_state.gsheet_saved = saved_ok
             st.session_state.saved_result = result
             st.session_state.phase = "done"
             st.rerun()
