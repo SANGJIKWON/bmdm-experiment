@@ -32,7 +32,7 @@
 # ============================================================
 
 import streamlit as st
-import json, re, copy, random, datetime, os, uuid, glob
+import json, re, copy, random, datetime, os, uuid, glob, time
 import anthropic
 
 # ★ Streamlit 1.30 이하에서는 set_page_config 가 반드시 첫 Streamlit 명령이어야 한다.
@@ -110,6 +110,30 @@ def now_kst():
 def now_kst_str():
     """기록용 한국 시각 문자열 (예: 2026-06-25 20:55:44)."""
     return now_kst().strftime("%Y-%m-%d %H:%M:%S")
+
+# ── ★ 단계별 응답 시각 기록 ──
+#   Streamlit은 버튼·폼 제출 때만 서버가 다시 실행되므로, 서버가 알 수 있는 시점은
+#   "화면을 처음 그린 시각(제시)"과 "제출을 서버가 받은 시각(제출)" 두 가지다.
+#   소요(초) = 제출 − 제시. 읽기·생각·작성 시간과 필수값 경고 뒤 다시 제출하기까지의 시간이 모두 들어가고,
+#   AI 응답 생성 대기 시간은 들어가지 않는다(다음 턴 제시 시각 − 이번 턴 제출 시각으로 따로 계산 가능).
+#   시각은 세션에 epoch 초(float)로 보관하고 저장할 때 KST 문자열로 바꾼다.
+def _ts_mark(key):
+    """해당 화면을 '처음' 그린 시각만 기록한다(경고 후 재표시·재실행에도 처음 시각 유지)."""
+    if st.session_state.get(key) is None:
+        st.session_state[key] = time.time()
+    return st.session_state[key]
+
+def _ts_fmt(ts):
+    """epoch 초 → 'YYYY-MM-DD HH:MM:SS'(KST). 값이 없으면 None."""
+    if ts is None:
+        return None
+    return datetime.datetime.fromtimestamp(float(ts), KST).strftime("%Y-%m-%d %H:%M:%S")
+
+def _ts_diff(start, end):
+    """두 시각의 차이(초, 소수 1자리). 한쪽이라도 없으면 None."""
+    if start is None or end is None:
+        return None
+    return round(max(0.0, float(end) - float(start)), 1)
 
 # ============================================================
 # Google Sheets 연결 (Streamlit Community Cloud용)
@@ -768,11 +792,13 @@ def run_task_phase():
     task_key = st.session_state.task_key
     task = TASK_INFO[task_key]
     prefix = "t_"
+    run_ts = time.time()   # ★ 이번 실행이 시작된 시각 ≈ 제출을 서버가 받은 시각(LLM 호출 전, 통신 지연 포함)
 
     st.title("📝 과제 수행")
 
     # [A] 초기 입력
     if not st.session_state.get(prefix+"initial_input"):
+        _ts_mark(prefix+"ts_initial_shown")   # ★ 과제 안내문을 처음 보여 준 시각
         st.markdown(task["instruction"])
         with st.form("initial_form"):
             user_input = st.text_area("당신의 주장과 이유를 자세히 작성하세요", height=150,
@@ -788,6 +814,7 @@ def run_task_phase():
         elif submitted and pre_conf == 0:
             st.warning("완벽도 슬라이더를 움직여 값을 선택해 주세요.")
         elif submitted:
+            st.session_state[prefix+"ts_initial_submit"] = run_ts   # ★ 최초 주장 제출 시각
             claims = engine.Extract_Claims(user_input)
             claim = claims[0]
             state = ConversationState()
@@ -839,6 +866,8 @@ def run_task_phase():
                     st.write(turn["user_response"])
 
         if not is_done:
+            turn_no = cycle_done + 1
+            shown_ts = _ts_mark(f"{prefix}ts_turn{turn_no}_shown")   # ★ 이번 턴 AI 질문을 처음 보여 준 시각
             cur_mode = st.session_state[prefix+"cur_mode"]
             # ★ 몰입 차단 / 확률적 재구성 전략일 때 0~100% 슬라이더 표시
             needs_conf_slider = (group == "experimental"
@@ -879,6 +908,7 @@ def run_task_phase():
                 st.warning("응답 내용을 입력해 주세요.")
             elif sent:
                 cur_mode = st.session_state[prefix+"cur_mode"]
+                st.session_state[f"{prefix}ts_turn{turn_no}_submit"] = run_ts   # ★ 이번 턴 응답 제출 시각
 
                 # [#1,#3] 측정은 참가자 자유응답 텍스트만 사용. 슬라이더 값은 HI에 주입하지 않음.
                 engine.Update_Claim(claim, cur_mode, user_resp)
@@ -901,6 +931,9 @@ def run_task_phase():
                     "assistant_prompts": st.session_state[prefix+"cur_prompts"],
                     "user_response": user_resp,
                     "probability_slider": prob_val,
+                    "shown_at": _ts_fmt(shown_ts),              # ★ AI 질문 제시 시각
+                    "submitted_at": _ts_fmt(run_ts),            # ★ 응답 제출 시각
+                    "response_sec": _ts_diff(shown_ts, run_ts), # ★ 응답에 걸린 시간(초)
                     "hallucination_metrics": dict(metrics),
                     "meta_cognitive_activation": dict(state.meta_cognitive_activation),
                 })
@@ -1004,6 +1037,28 @@ _SYSTEM_LEAF_MAP = {
     "reality_monitoring": "[알고리즘_메타인지] 현실 모니터링",
 }
 
+# ── ★ 단계별 시각 칼럼 (result["timing"]의 키 → 시트 칼럼명), 27개 ──
+TIMING_COLUMNS = [
+    ("session_start_at",  "[시간] 접속_시각"),
+    ("exp_start_at",      "[시간] 실험시작_시각"),
+    ("initial_shown_at",  "[시간] 최초주장_제시_시각"),
+    ("initial_submit_at", "[시간] 최초주장_제출_시각"),
+    ("initial_sec",       "[시간] 최초주장_소요(초)"),
+]
+for _k in range(1, FIXED_CYCLES + 1):
+    TIMING_COLUMNS += [
+        (f"turn{_k}_shown_at",  f"[시간] 턴{_k}_제시_시각"),
+        (f"turn{_k}_submit_at", f"[시간] 턴{_k}_제출_시각"),
+        (f"turn{_k}_sec",       f"[시간] 턴{_k}_소요(초)"),
+    ]
+TIMING_COLUMNS += [
+    ("final_shown_at",  "[시간] 최종제출_제시_시각"),
+    ("final_submit_at", "[시간] 최종제출_제출_시각"),
+    ("final_sec",       "[시간] 최종제출_소요(초)"),
+    ("total_sec",       "[시간] 총_소요(초)"),
+]
+_SYSTEM_LEAF_MAP.update(dict(TIMING_COLUMNS))
+
 def get_korean_name(key_path):
     key_str = str(key_path).lower()
     last_part = key_str.split('.')[-1]
@@ -1037,7 +1092,8 @@ def get_korean_name(key_path):
 
 # ============================================================
 # 표준 칼럼 순서 (CANONICAL) — 패널 연동판
-# flatten_result_full(result) 가 생성하는 35개 키의 정확한 순열.
+# flatten_result_full(result) 가 생성하는 62개 키의 정확한 순열.
+# (기존 35개 + 단계별 시각 27개. 시각 칼럼은 맨 뒤에 붙여 기존 35개의 위치는 그대로다.)
 # CSV·구글시트 양쪽이 모두 이 순서를 단일 기준으로 사용한다.
 # ============================================================
 CANONICAL_COLUMNS = [
@@ -1051,7 +1107,7 @@ CANONICAL_COLUMNS = [
     "[알고리즘_최종] 확신 대비 근거 부족", "[알고리즘_최종] 출처 모호성", "[알고리즘_최종] 정서 기반 판단", "[알고리즘_최종] 확신-근거 불일치", "[알고리즘_최종] 비일관성",
     "[알고리즘_메타인지] 인지적 거리두기", "[알고리즘_메타인지] 현실 모니터링", "[알고리즘_메타인지] 반사실적 사고", "[알고리즘_메타인지] 지적 겸손",
     "[시스템] 진행된_대화_턴수", "[로그] 대화 전체 기록",
-]
+] + [_name for _key, _name in TIMING_COLUMNS]   # ★ 단계별 시각 27개
 
 def flatten_result_full(d, prefix=""):
     """result dict를 전체 칼럼 매핑으로 평탄화."""
@@ -1120,6 +1176,17 @@ def _save_row_to_gsheet(result):
         ws.append_row(new_row)
         return True
 
+    # ★ 기존 헤더가 새 헤더의 '앞부분'과 같으면(칼럼이 뒤에만 추가된 경우: 35 → 62칼럼)
+    #   기존 행은 건드리지 않고 헤더 1행만 넓힌 뒤 행을 추가한다.
+    #   전체 재기록을 하지 않으므로 두 사람이 동시에 제출해도 서로의 행을 덮어쓰지 않는다.
+    old_trim = list(old_header)
+    while old_trim and not old_trim[-1].strip():
+        old_trim.pop()
+    if has_header and old_trim and desired[:len(old_trim)] == old_trim:
+        ws.update(f"A1:{rowcol_to_a1(1, len(desired))}", [desired])
+        ws.append_row(new_row)
+        return True
+
     # 헤더가 다르거나 없음 → 기존 행을 칼럼명 기준으로 재매핑하여 전체 재기록
     migrated = [desired]
     for row in existing[1:]:
@@ -1183,6 +1250,7 @@ def render_host_panel():
             for k in [kk for kk in st.session_state if kk.startswith("t_")]:
                 del st.session_state[k]            # ★ 이전 과제 상태 초기화 (다른 셀 전환 시 잔존 방지)
             st.session_state.participant_id = "ADMIN_" + uuid.uuid4().hex[:6].upper()
+            st.session_state["ts_exp_start"] = time.time()   # ★ 관리자 시작도 시작 시각을 새로 기록
             st.session_state.cell = cell_choice
             st.session_state.group = info["group"]
             st.session_state.task_key = info["task"]
@@ -1375,6 +1443,28 @@ def _setup_task_at_cycle(target_cycle):
 #   - 사전·사후 설문 없음. 최종 제출(제목·판단 이유·완벽도) + 알고리즘 산출 데이터만 저장.
 #   - return_status 에 업체로 돌려보내는 상태코드(완료/아웃)를 함께 기록해 업체 데이터와 대조 가능.
 # ============================================================
+def _build_timing() -> dict:
+    """세션에 기록된 단계별 시각을 저장용 dict로 정리. 도달하지 못한 단계는 None(시트에서는 빈칸)."""
+    g = st.session_state.get
+    t = {
+        "session_start_at":  _ts_fmt(g("ts_session_start")),
+        "exp_start_at":      _ts_fmt(g("ts_exp_start")),
+        "initial_shown_at":  _ts_fmt(g("t_ts_initial_shown")),
+        "initial_submit_at": _ts_fmt(g("t_ts_initial_submit")),
+        "initial_sec":       _ts_diff(g("t_ts_initial_shown"), g("t_ts_initial_submit")),
+    }
+    for k in range(1, FIXED_CYCLES + 1):
+        shown, sub = g(f"t_ts_turn{k}_shown"), g(f"t_ts_turn{k}_submit")
+        t[f"turn{k}_shown_at"]  = _ts_fmt(shown)
+        t[f"turn{k}_submit_at"] = _ts_fmt(sub)
+        t[f"turn{k}_sec"]       = _ts_diff(shown, sub)
+    t["final_shown_at"]  = _ts_fmt(g("t_ts_final_shown"))
+    t["final_submit_at"] = _ts_fmt(g("t_ts_final_submit"))
+    t["final_sec"]       = _ts_diff(g("t_ts_final_shown"), g("t_ts_final_submit"))
+    t["total_sec"]       = _ts_diff(g("ts_exp_start"), g("t_ts_final_submit"))
+    return t
+
+
 def _build_result(status: str, post_conf=None, final_title: str = "", final_reason: str = ""):
     state = st.session_state.get("t_state") or ConversationState()
     init_m = st.session_state.get("t_initial_metrics", {}) or {}
@@ -1411,6 +1501,7 @@ def _build_result(status: str, post_conf=None, final_title: str = "", final_reas
             "total_cycles": state.cycle_count,
             "transcript": st.session_state.get("t_transcript", []),
         },
+        "timing": _build_timing(),   # ★ 단계별 제시·제출 시각과 소요 시간
     }
 
 
@@ -1523,6 +1614,7 @@ def init_session():
     # ★ 접속 URL의 panel_id 를 세션에 고정 (최초 1회)
     if "panel_id" not in st.session_state:
         st.session_state.panel_id = get_panel_id_from_url()
+    _ts_mark("ts_session_start")   # ★ 이 세션이 처음 열린 시각
 
 init_session()
 render_host_panel()
@@ -1572,6 +1664,7 @@ if st.session_state.phase == "intro":
 - 모든 응답은 연구 목적으로만 익명 활용됩니다
     """)
     if st.button("실험 시작하기", use_container_width=True, type="primary"):
+        st.session_state["ts_exp_start"] = time.time()   # ★ '실험 시작하기'를 누른 시각
         pid = st.session_state.get("panel_id", "")
         is_admin = bool(st.session_state.get("host_auth"))
         # 중복 참여 차단 (관리자 세션 제외)
@@ -1607,6 +1700,8 @@ elif st.session_state.phase == "task":
 elif st.session_state.phase == "final":
     task_key = st.session_state.get("task_key", "creative")
     task = TASK_INFO[task_key]
+    final_run_ts = time.time()       # ★ 이번 실행 시작 시각 ≈ 제출을 서버가 받은 시각
+    _ts_mark("t_ts_final_shown")     # ★ 최종 제출 화면을 처음 보여 준 시각
     st.title("📝 최종 제출")
     st.caption("AI와의 대화를 바탕으로 최종 결과물을 제출해 주세요.")
     with st.expander("📌 내가 처음 작성한 내용 보기", expanded=False):
@@ -1626,6 +1721,7 @@ elif st.session_state.phase == "final":
         elif post_conf == 0:
             st.warning("완벽도 슬라이더를 움직여 값을 선택해 주세요.")
         else:
+            st.session_state["t_ts_final_submit"] = final_run_ts   # ★ 최종 제출 시각
             result = _build_result(STATUS_COMPLETE, post_conf, final_title.strip(), final_reason.strip())
             saved_ok = _persist_result(result)
             st.session_state.gsheet_saved = saved_ok
